@@ -1,5 +1,5 @@
 
-import { useRouter, useFocusEffect } from "expo-router";
+import { useRouter, useFocusEffect, useLocalSearchParams } from "expo-router";
 import React, { useCallback, useState } from "react";
 import {
   Alert,
@@ -35,12 +35,20 @@ type Medicine = {
   mauSac: string;
   gioUong: string[];
   lieuDung: string; // Liều OCR nhận diện, dùng làm giá trị gợi ý
+  soLuong: string;
+  tongSoVien: string;
+  donViTong: string;
+  nhomTonKhoId: string;
+  ngayBatDau: string;
+  thuTrongTuan: number[];
+  truocSauAn: "TRUOC" | "SAU" | "KHONG";
   lieuDungTheoGio: Record<string, string>;
   lanMoiNgay: string;
   ghiChu: string;
   congDung: string;
   nhomThuoc: string;
   tacDungPhu: string;
+  chongChiDinh: string;
   luuY: string;
 };
 
@@ -51,6 +59,52 @@ type GoiYGio = {
   color: string;
   bg: string;
 };
+
+const CAC_NGAY = [
+  { value: 1, label: "T2" },
+  { value: 2, label: "T3" },
+  { value: 3, label: "T4" },
+  { value: 4, label: "T5" },
+  { value: 5, label: "T6" },
+  { value: 6, label: "T7" },
+  { value: 0, label: "CN" },
+];
+
+function ngayHienTai() {
+  const date = new Date();
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function laySoLuongMoiLan(lieuDung: string) {
+  const text = lieuDung.trim();
+  const fractionMatch = text.match(/(?:^|[^\d])(\d+)\s*\/\s*(\d+)\s*(?:viên|gói|chai|ống|ml|lọ|tuýp|túi|vỉ|hộp)?\b/i);
+  if (fractionMatch) {
+    const numerator = Number(fractionMatch[1]);
+    const denominator = Number(fractionMatch[2]);
+    if (denominator > 0) {
+      return String(Math.max(1, Math.ceil(numerator / denominator)));
+    }
+  }
+
+  const match = text.match(/(?:^|[^\d/])(\d+(?:[.,]\d+)?)\s*(?:viên|gói|chai|ống|ml|lọ|tuýp|túi|vỉ|hộp)?\b/i);
+  if (!match) return "1";
+  return String(Math.max(1, Math.ceil(Number(match[1].replace(",", ".")))));
+}
+
+function layDonViTong(lieuDung: string) {
+  const match = String(lieuDung || "").match(
+    /\b(viên|gói|chai|ống|ml|lọ|tuýp|túi|vỉ|hộp)\b/i
+  );
+  return match ? match[1].toLowerCase() : "viên";
+}
+
+function layDonViHienThi(medicine: Medicine) {
+  const donViOCR = String(medicine.donViTong || "").trim().toLowerCase();
+  if (donViOCR && /\b(viên|gói|chai|ống|ml|lọ|tuýp|túi|vỉ|hộp)\b/i.test(donViOCR)) {
+    return layDonViTong(donViOCR);
+  }
+  return layDonViTong(medicine.lieuDung);
+}
 
 function goiYGio(
   thoiGian: any,
@@ -94,17 +148,65 @@ export default function ThemThuoc() {
   const { benhNhanDangChon, vaiTro } = useAuth();
   const thongTinId = benhNhanDangChon?.THONGTIN_ID;
   const laBenhNhan = vaiTro === "BENH_NHAN";
+  const params = useLocalSearchParams<{ thuocId?: string }>();
+  const thuocDangSuaId = String(params.thuocId || "");
 
   const [danhSachThuoc, setDanhSachThuoc] = useState<Medicine[]>([]);
   const [dangLuu, setDangLuu] = useState(false);
   const [dangQuet, setDangQuet] = useState(false);
   const [anhXemTruoc, setAnhXemTruoc] = useState<string | null>(null);
   const [mimeXemTruoc, setMimeXemTruoc] = useState("image/jpeg");
+  const [chiTietMoRong, setChiTietMoRong] = useState<string[]>([]);
 
   const [thoiGianUong, setThoiGianUong] =
     useState<ThoiGianUong>(THOI_GIAN_MAC_DINH);
 
   const router = useRouter();
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!thuocDangSuaId) return;
+      let active = true;
+      const loadMedication = async () => {
+        try {
+          const response = await api(`/thuoc/${thuocDangSuaId}`);
+          const item = response.data;
+          if (!active || !item) return;
+          const days = typeof item.THU_TRONG_TUAN === "string"
+            ? JSON.parse(item.THU_TRONG_TUAN)
+            : item.THU_TRONG_TUAN;
+          setDanhSachThuoc([{
+            id: thuocDangSuaId,
+            tenThuoc: item.TENTHUOC || "",
+            mauSac: item.MAUTHUOC || "",
+            gioUong: [String(item.GIOUONG || "").slice(0, 5)],
+            lieuDung: item.LIEUDUNG || "",
+            soLuong: String(item.SOLUONG ?? 1),
+            tongSoVien: item.TONG_SO_VIEN == null ? "" : String(item.TONG_SO_VIEN),
+            donViTong: layDonViTong(String(item.LIEUDUNG || "")),
+            nhomTonKhoId: item.NHOM_TON_KHO_ID || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            ngayBatDau: String(item.NGAY_BAT_DAU || ngayHienTai()).slice(0, 10),
+            thuTrongTuan: Array.isArray(days) ? days.map(Number) : [0, 1, 2, 3, 4, 5, 6],
+            truocSauAn: item.TRUOC_SAU_AN || "KHONG",
+            lieuDungTheoGio: {},
+            lanMoiNgay: String(item.LANMOINGAY || ""),
+            ghiChu: item.GHI_CHU || "",
+            congDung: item.CONGDUNG || "",
+            nhomThuoc: item.NHOM_THUOC || "",
+            chongChiDinh: item.CHONG_CHI_DINH || "",
+            tacDungPhu: item.TAC_DUNG_PHU || "",
+            luuY: item.LUU_Y || "",
+          }]);
+        } catch {
+          Alert.alert("Không tải được thuốc", "Vui lòng kiểm tra kết nối và thử mở lại thông tin thuốc.");
+        }
+      };
+      void loadMedication();
+      return () => {
+        active = false;
+      };
+    }, [thuocDangSuaId])
+  );
 
   // TẢI THIẾT LẬP GIỜ MỖI KHI MỞ MÀN HÌNH
   useFocusEffect(
@@ -170,12 +272,20 @@ export default function ThemThuoc() {
     mauSac: "",
     gioUong: [],
     lieuDung: "",
+    soLuong: "1",
+    tongSoVien: "",
+    donViTong: "",
+    nhomTonKhoId: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+    ngayBatDau: ngayHienTai(),
+    thuTrongTuan: [0, 1, 2, 3, 4, 5, 6],
+    truocSauAn: "KHONG",
     lieuDungTheoGio: {},
     lanMoiNgay: "",
     ghiChu: "",
     congDung: "",
     nhomThuoc: "",
     tacDungPhu: "",
+    chongChiDinh: "",
     luuY: "",
   });
 
@@ -210,12 +320,36 @@ export default function ThemThuoc() {
       prev.map((item) => {
         if (item.id !== id) return item;
 
-        const gioMoi = item.gioUong.includes(time)
+        const gioMoi = thuocDangSuaId
+          ? [time]
+          : item.gioUong.includes(time)
           ? item.gioUong.filter((gio) => gio !== time)
           : [...item.gioUong, time].sort();
 
         return { ...item, gioUong: gioMoi };
       })
+    );
+  };
+
+  const toggleNgayUong = (id: string, day: number) => {
+    setDanhSachThuoc((previous) =>
+      previous.map((item) => {
+        if (item.id !== id) return item;
+        const thuTrongTuan = item.thuTrongTuan.includes(day)
+          ? item.thuTrongTuan.filter((value) => value !== day)
+          : [...item.thuTrongTuan, day];
+        return { ...item, thuTrongTuan };
+      })
+    );
+  };
+
+  const chonHangNgay = (id: string) => {
+    setDanhSachThuoc((previous) =>
+      previous.map((item) =>
+        item.id === id
+          ? { ...item, thuTrongTuan: [0, 1, 2, 3, 4, 5, 6] }
+          : item
+      )
     );
   };
 
@@ -352,22 +486,6 @@ export default function ThemThuoc() {
 
       const danhSachMoi: Medicine[] = medications.map(
         (medicine: any, index: number) => {
-          const ghiChuOCR = [
-            medicine.hoatChat
-              ? `Hoạt chất: ${medicine.hoatChat}`
-              : "",
-            medicine.nongDo
-              ? `Nồng độ: ${medicine.nongDo}`
-              : "",
-            medicine.truocSauAn &&
-            medicine.truocSauAn !== "KHONG"
-              ? `Trước/sau ăn: ${medicine.truocSauAn}`
-              : "",
-            medicine.ghiChu || "",
-          ]
-            .filter(Boolean)
-            .join(" | ");
-
           return {
             id: `${Date.now()}-${index}-${Math.random()}`,
             tenThuoc: medicine.tenThuoc || "",
@@ -377,6 +495,19 @@ export default function ThemThuoc() {
               thoiGianUong
             ),
             lieuDung: medicine.lieuDung || "",
+            soLuong: laySoLuongMoiLan(String(medicine.lieuDung || "")),
+            tongSoVien:
+              medicine.tongSoLuong != null
+                ? String(medicine.tongSoLuong)
+                : "",
+            donViTong: medicine.donViTong || "",
+            nhomTonKhoId: `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 8)}`,
+            ngayBatDau: ngayHienTai(),
+            thuTrongTuan: [0, 1, 2, 3, 4, 5, 6],
+            truocSauAn:
+              medicine.truocSauAn === "TRUOC" || medicine.truocSauAn === "SAU"
+                ? medicine.truocSauAn
+                : "KHONG",
             lieuDungTheoGio: Object.fromEntries(
               goiYGio(medicine.thoiGianUong, thoiGianUong).map((gio) => [
                 gio,
@@ -387,10 +518,11 @@ export default function ThemThuoc() {
               medicine.lanMoiNgay != null
                 ? String(medicine.lanMoiNgay)
                 : "",
-            ghiChu: ghiChuOCR,
+            ghiChu: String(medicine.ghiChu || "").trim(),
             congDung: medicine.congDung || "",
             nhomThuoc: medicine.nhomThuoc || "",
             tacDungPhu: medicine.tacDungPhu || "",
+            chongChiDinh: medicine.chongChiDinh || "",
             luuY: medicine.luuY || "",
           };
         }
@@ -416,6 +548,11 @@ export default function ThemThuoc() {
 
   // ================= LƯU TẤT CẢ =================
   const handleSaveAll = async () => {
+    if (laBenhNhan) {
+      Alert.alert("Không có quyền", "Chỉ người thân được quản lý thông tin thuốc.");
+      return;
+    }
+
     if (!thongTinId) {
       Alert.alert(
         "Chưa chọn hồ sơ",
@@ -439,6 +576,11 @@ export default function ThemThuoc() {
       return;
     }
 
+    if (thuocDangSuaId && danhSachThuoc.length !== 1) {
+      Alert.alert("Không thể cập nhật", "Chỉ có thể cập nhật một thuốc mỗi lần.");
+      return;
+    }
+
     for (const medicine of danhSachThuoc) {
       if (!medicine.tenThuoc.trim()) {
         Alert.alert("Lỗi", "Có thuốc chưa nhập tên.");
@@ -455,6 +597,16 @@ export default function ThemThuoc() {
 
       if (!medicine.lieuDung.trim()) {
         Alert.alert("Lỗi", `Bạn chưa nhập liều dùng cho thuốc "${medicine.tenThuoc}".`);
+        return;
+      }
+
+      if (!medicine.thuTrongTuan.length) {
+        Alert.alert("Lỗi", `Bạn chưa chọn ngày uống cho thuốc "${medicine.tenThuoc}".`);
+        return;
+      }
+
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(medicine.ngayBatDau)) {
+        Alert.alert("Lỗi", `Ngày bắt đầu của thuốc "${medicine.tenThuoc}" không hợp lệ.`);
         return;
       }
     }
@@ -476,25 +628,42 @@ export default function ThemThuoc() {
             ? parsedLanMoiNgay
             : medicine.gioUong.length;
 
-        for (const gio of medicine.gioUong) {
+        const gioUongCanLuu = thuocDangSuaId
+          ? [medicine.gioUong[0]]
+          : medicine.gioUong;
+        for (const gio of gioUongCanLuu) {
           const lieuDung = medicine.lieuDung.trim();
-
-          // Lưu lịch uống vào Backend
-          const saved = await api("/thuoc", {
-            method: "POST",
-            body: JSON.stringify({
+          const medicationPayload = {
               thongTinId,
               tenThuoc: medicine.tenThuoc.trim(),
               mauThuoc: medicine.mauSac.trim() || null,
               lieuDung,
+              soLuong: Number(medicine.soLuong) || 1,
+              tongSoVien: medicine.tongSoVien ? Number(medicine.tongSoVien) : null,
+              nhomTonKhoId: medicine.nhomTonKhoId,
+              ngayBatDau: medicine.ngayBatDau,
+              thuTrongTuan: medicine.thuTrongTuan,
+              truocSauAn: medicine.truocSauAn,
+              ghiChu: medicine.ghiChu || null,
+              nhomThuoc: medicine.nhomThuoc || null,
+              congDung: medicine.congDung || null,
+              chongChiDinh: medicine.chongChiDinh || null,
+              tacDungPhu: medicine.tacDungPhu || null,
+              luuY: medicine.luuY || null,
               lanMoiNgay: lanMoiNgayHopLe,
               gioUong: gio,
-            }),
-          });
+            };
+          const saved = await api(
+            thuocDangSuaId ? `/thuoc/${thuocDangSuaId}` : "/thuoc",
+            {
+              method: thuocDangSuaId ? "PUT" : "POST",
+              body: JSON.stringify(medicationPayload),
+            }
+          );
           tongBanGhi++;
 
           // Tạo lịch nhắc cục bộ, chỉ trên điện thoại bệnh nhân
-          if (laBenhNhan && duocCapQuyenThongBao) {
+          if (!thuocDangSuaId && laBenhNhan && duocCapQuyenThongBao) {
             try {
               // Hủy lịch HappyCare cũ trùng tên thuốc và giờ trước khi tạo lịch mới
               await huyLichTheoTenVaGio(medicine.tenThuoc.trim(), gio);
@@ -504,6 +673,8 @@ export default function ThemThuoc() {
                 soLuong: lieuDung,
                 gio,
                 thongTin: medicine.ghiChu || undefined,
+                ngayBatDau: medicine.ngayBatDau,
+                thuTrongTuan: medicine.thuTrongTuan,
               });
               tongThongBao++;
             } catch (loiThongBao: any) {
@@ -515,7 +686,9 @@ export default function ThemThuoc() {
 
       Alert.alert(
         "Thành công 💚",
-        !laBenhNhan
+        thuocDangSuaId
+          ? "Đã cập nhật thông tin thuốc."
+          : !laBenhNhan
           ? `Đã lưu ${danhSachThuoc.length} thuốc và ${tongBanGhi} lịch uống cho bệnh nhân.`
           : duocCapQuyenThongBao
           ? `Đã lưu ${danhSachThuoc.length} thuốc, ${tongBanGhi} lịch uống và tạo ${tongThongBao} lịch nhắc trên điện thoại.`
@@ -538,6 +711,22 @@ export default function ThemThuoc() {
       setDangLuu(false);
     }
   };
+
+  if (laBenhNhan) {
+    return (
+      <View style={[styles.container, { justifyContent: "center", padding: 24 }]}>
+        <Text style={{ fontSize: 24, fontWeight: "800", color: "#225C43", textAlign: "center" }}>
+          Người thân quản lý thuốc
+        </Text>
+        <Text style={{ fontSize: 18, color: "#506576", textAlign: "center", marginTop: 12 }}>
+          Màn hình thêm và sửa thuốc chỉ dành cho người thân.
+        </Text>
+        <TouchableOpacity style={styles.saveButton} onPress={() => router.back()}>
+          <Text style={styles.saveButtonText}>Quay lại</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
 
   // ================= GIAO DIỆN =================
   return (
@@ -601,7 +790,7 @@ export default function ThemThuoc() {
           </View>
 
           <Text style={styles.title}>
-            Thêm thuốc
+            {thuocDangSuaId ? "Sửa thuốc" : "Thêm thuốc"}
           </Text>
 
           <Text style={styles.subtitle}>
@@ -630,6 +819,8 @@ export default function ThemThuoc() {
           </TouchableOpacity>
         </View>
 
+        {!thuocDangSuaId && (
+          <>
         {/* CÀI ĐẶT GIỜ */}
         <TouchableOpacity
           activeOpacity={0.85}
@@ -751,6 +942,8 @@ export default function ThemThuoc() {
             Thêm thuốc thủ công
           </Text>
         </TouchableOpacity>
+          </>
+        )}
 
         {/* DANH SÁCH THUỐC */}
         {danhSachThuoc.map((medicine, index) => (
@@ -813,10 +1006,99 @@ export default function ThemThuoc() {
             </Text>
             <TextInput
               value={medicine.lieuDung}
-              onChangeText={(value) => capNhatThuoc(medicine.id, "lieuDung", value)}
+              onChangeText={(value) => {
+                capNhatThuoc(medicine.id, "lieuDung", value);
+                capNhatThuoc(
+                  medicine.id,
+                  "soLuong",
+                  laySoLuongMoiLan(value)
+                );
+                capNhatThuoc(
+                  medicine.id,
+                  "donViTong",
+                  layDonViTong(value)
+                );
+              }}
               style={styles.input}
               placeholder="Ví dụ: 1 viên, 5 ml"
               placeholderTextColor="#8AA6C0"
+              editable={!dangLuu}
+            />
+
+            <Text style={styles.label}>
+              Tổng số lượng hiện có
+            </Text>
+            <TextInput
+              value={
+                medicine.tongSoVien
+                  ? `${medicine.tongSoVien} ${layDonViHienThi(medicine)}`
+                  : ""
+              }
+              onChangeText={(value) => {
+                const soLuong = value.replace(/\D/g, "");
+                capNhatThuoc(medicine.id, "tongSoVien", soLuong);
+              }}
+              style={styles.input}
+              placeholder={`14 ${layDonViHienThi(medicine)}`}
+              keyboardType="number-pad"
+              editable={!dangLuu}
+            />
+
+            <Text style={styles.label}>Ngày bắt đầu uống</Text>
+            <TextInput
+              value={medicine.ngayBatDau}
+              onChangeText={(value) => capNhatThuoc(medicine.id, "ngayBatDau", value)}
+              style={styles.input}
+              placeholder="YYYY-MM-DD"
+              editable={!dangLuu}
+            />
+
+            <Text style={styles.label}>Ngày uống trong tuần</Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+              <TouchableOpacity
+                onPress={() => chonHangNgay(medicine.id)}
+                style={{ padding: 10, borderRadius: 10, backgroundColor: medicine.thuTrongTuan.length === 7 ? "#DDF3E8" : "#F2F5F7" }}
+              >
+                <Text style={{ fontWeight: "700" }}>Hằng ngày</Text>
+              </TouchableOpacity>
+              {CAC_NGAY.map((day) => {
+                const selected = medicine.thuTrongTuan.includes(day.value);
+                return (
+                  <TouchableOpacity
+                    key={day.label}
+                    onPress={() => toggleNgayUong(medicine.id, day.value)}
+                    style={{ padding: 10, minWidth: 42, alignItems: "center", borderRadius: 10, backgroundColor: selected ? "#DDF3E8" : "#F2F5F7" }}
+                  >
+                    <Text style={{ fontWeight: "700" }}>{day.label}</Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            <Text style={styles.label}>Thời điểm so với bữa ăn</Text>
+            <View style={{ flexDirection: "row", gap: 8, marginBottom: 14 }}>
+              {([
+                ["TRUOC", "Trước ăn"],
+                ["SAU", "Sau ăn"],
+                ["KHONG", "Không liên quan"],
+              ] as const).map(([value, label]) => (
+                <TouchableOpacity
+                  key={value}
+                  onPress={() => capNhatThuoc(medicine.id, "truocSauAn", value)}
+                  style={{ flex: 1, padding: 10, alignItems: "center", borderRadius: 10, backgroundColor: medicine.truocSauAn === value ? "#DDF3E8" : "#F2F5F7" }}
+                >
+                  <Text style={{ textAlign: "center", fontWeight: "700" }}>{label}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+
+            <Text style={styles.label}>Ghi chú của bác sĩ</Text>
+            <TextInput
+              value={medicine.ghiChu}
+              onChangeText={(value) => capNhatThuoc(medicine.id, "ghiChu", value)}
+              style={[styles.input, { minHeight: 76, textAlignVertical: "top" }]}
+              placeholder="Ví dụ: Uống với nhiều nước, không bẻ đôi viên thuốc"
+              multiline
               editable={!dangLuu}
             />
 
@@ -861,10 +1143,22 @@ export default function ThemThuoc() {
               medicine.luuY
             ) ? (
               <View style={styles.thongTinThuocBox}>
-                <Text style={styles.thongTinThuocTitle}>
-                  💊 Tìm hiểu về thuốc
-                </Text>
+                <TouchableOpacity
+                  onPress={() =>
+                    setChiTietMoRong((current) =>
+                      current.includes(medicine.id)
+                        ? current.filter((id) => id !== medicine.id)
+                        : [...current, medicine.id]
+                    )
+                  }
+                >
+                  <Text style={styles.thongTinThuocTitle}>
+                    💊 {chiTietMoRong.includes(medicine.id) ? "Thu gọn thông tin thuốc" : "Xem thêm thông tin thuốc"}
+                  </Text>
+                </TouchableOpacity>
 
+                {chiTietMoRong.includes(medicine.id) && (
+                  <>
                 {medicine.congDung ? (
                   <View style={styles.thongTinItem}>
                     <Text style={styles.thongTinLabel}>
@@ -901,6 +1195,17 @@ export default function ThemThuoc() {
                   </View>
                 ) : null}
 
+                {medicine.chongChiDinh ? (
+                  <View style={styles.thongTinItem}>
+                    <Text style={styles.thongTinLabel}>
+                      ⛔ Chống chỉ định
+                    </Text>
+                    <Text style={styles.thongTinText}>
+                      {medicine.chongChiDinh}
+                    </Text>
+                  </View>
+                ) : null}
+
                 {medicine.luuY ? (
                   <View style={styles.thongTinItem}>
                     <Text style={styles.thongTinLabel}>
@@ -917,9 +1222,24 @@ export default function ThemThuoc() {
                   Thông tin tham khảo, không thay thế hướng dẫn
                   của bác sĩ hoặc dược sĩ.
                 </Text>
+                  </>
+                )}
               </View>
             ) : null}
 
+            {thuocDangSuaId ? (
+              <>
+                <Text style={styles.label}>Giờ uống</Text>
+                <TextInput
+                  value={medicine.gioUong[0] || ""}
+                  onChangeText={(value) => capNhatThuoc(medicine.id, "gioUong", [value])}
+                  style={styles.input}
+                  placeholder="HH:mm"
+                  editable={!dangLuu}
+                />
+              </>
+            ) : (
+            <>
             {/* GIỜ UỐNG */}
             <View style={styles.timeHeader}>
               <Text style={styles.label}>
@@ -1015,6 +1335,8 @@ export default function ThemThuoc() {
                   : "Chưa chọn giờ uống"}
               </Text>
             </View>
+            </>
+            )}
           </View>
         ))}
 
@@ -1034,6 +1356,8 @@ export default function ThemThuoc() {
             <Text style={styles.saveButtonText}>
               {dangLuu
                 ? "⏳ ĐANG LƯU..."
+                : thuocDangSuaId
+                ? "💾  CẬP NHẬT THUỐC"
                 : `💾  LƯU ${danhSachThuoc.length} THUỐC`}
             </Text>
           </TouchableOpacity>
@@ -1383,6 +1707,22 @@ const styles = StyleSheet.create({
     width: "100%",
     minHeight: 50,
     color: "#244C72",
+  },
+
+  stockRow: {
+    flexDirection: "row",
+    alignItems: "center",
+  },
+
+  stockInput: {
+    width: "78%",
+    marginRight: 12,
+  },
+
+  stockUnit: {
+    color: "#244C72",
+    fontSize: 16,
+    fontWeight: "700",
   },
 
   // GHI CHÚ OCR

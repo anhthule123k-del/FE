@@ -10,9 +10,11 @@ import React, {
   useState,
   useCallback,
   useRef,
+  useMemo,
 } from "react";
 import {
   Alert,
+  Image,
   Modal,
   Platform,
   ScrollView,
@@ -24,7 +26,7 @@ import {
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
 import axios from "axios";
-import { api } from "../../services/api";
+import { api, guiLoiClient } from "../../services/api";
 import { useAuth } from "../../services/auth";
 import {
   dongBoLichNhacTuServer,
@@ -40,6 +42,20 @@ interface Thuoc {
   mauSac: string;
   gioUong: string;
   anhMauUrl?: string;
+  tongSoVien: number | null;
+  truocSauAn: string;
+  ghiChu: string;
+  ngayBatDau: string;
+  thuTrongTuan: number[] | null;
+  baoCaoId?: number;
+  trangThai?: string;
+  daBaoNguoiThan: boolean;
+}
+
+interface CaUong {
+  id: string;
+  gioUong: string;
+  thuoc: Thuoc[];
 }
 
 interface KetQuaDoiChieu {
@@ -49,27 +65,13 @@ interface KetQuaDoiChieu {
   mucDoTuongDong?: string;
   nhanXet?: string;
   canhBao?: string;
+  soVienDuKien?: number;
 }
 
 const CLOUDINARY_URL =
   "https://api.cloudinary.com/v1_1/yszpdxwd/image/upload";
 
 const UPLOAD_PRESET = "rswv9uqe";
-
-const BO_CAU_HOI = [
-  "Bạn đã uống đúng số lượng và đúng loại thuốc theo lịch nhắc chưa?",
-  "Bạn đã uống thuốc theo đúng liều lượng được nhắc hôm nay chưa?",
-  "Bạn đã uống đủ số thuốc được nhắc ở thời điểm này chưa?",
-  "Bạn đã uống đúng thuốc theo lịch HappyCare nhắc chưa?",
-  "Bạn đã uống thuốc này đúng liều được hướng dẫn chưa?",
-  "Bạn đã uống đủ thuốc của lần nhắc này chưa?",
-  "Bạn đã kiểm tra và uống đúng thuốc theo lịch chưa?",
-  "Bạn đã hoàn thành việc uống thuốc theo lịch nhắc chưa?",
-  "Bạn đã uống thuốc được nhắc vào thời điểm này chưa?",
-  "Bạn đã uống đúng số viên thuốc cần dùng ở lần này chưa?",
-  "Bạn đã kiểm tra và uống đúng thuốc theo lịch chưa?",
-  "Bạn đã uống đủ liều thuốc theo lịch hôm nay chưa?",
-];
 
 const LUA_CHON_XAC_NHAN = [
   "Đã uống đúng",
@@ -81,6 +83,13 @@ function hienThiLieuDung(value: string) {
   return value.replace(/\s*\/\s*lần\s*/gi, "").trim();
 }
 
+function layDonViThuoc(lieuDung: string) {
+  const match = String(lieuDung || "").match(
+    /\b(viên|gói|chai|ống|ml|lọ|tuýp|túi|vỉ|hộp)\b/i
+  );
+  return match ? match[1].toLowerCase() : "viên";
+}
+
 function layNgayHomNay() {
   const now = new Date();
 
@@ -88,6 +97,50 @@ function layNgayHomNay() {
     2,
     "0"
   )}-${String(now.getDate()).padStart(2, "0")}`;
+}
+
+function layNgayTrongTuan(value: unknown): number[] | null {
+  if (value == null) return null;
+  try {
+    const days = typeof value === "string" ? JSON.parse(value) : value;
+    return Array.isArray(days) ? days.map(Number) : null;
+  } catch {
+    return null;
+  }
+}
+
+function layBuoi(gio: string) {
+  const hour = Number(gio.slice(0, 2));
+  if (hour < 11) return "Sáng";
+  if (hour < 14) return "Trưa";
+  if (hour < 18) return "Chiều";
+  return "Tối";
+}
+
+function taoCacCa(thuocList: Thuoc[]): CaUong[] {
+  const sorted = [...thuocList].sort((a, b) => a.gioUong.localeCompare(b.gioUong));
+  const groups: CaUong[] = [];
+  for (const medicine of sorted) {
+    const previous = groups[groups.length - 1];
+    const minute = (time: string) => {
+      const [hour, mins] = time.split(":").map(Number);
+      return hour * 60 + mins;
+    };
+    if (
+      previous &&
+      layBuoi(previous.gioUong) === layBuoi(medicine.gioUong) &&
+      minute(medicine.gioUong) - minute(previous.gioUong) <= 30
+    ) {
+      previous.thuoc.push(medicine);
+    } else {
+      groups.push({
+        id: `${layBuoi(medicine.gioUong)}-${medicine.gioUong}`,
+        gioUong: medicine.gioUong,
+        thuoc: [medicine],
+      });
+    }
+  }
+  return groups;
 }
 
 export default function DanhSachThuoc() {
@@ -105,6 +158,7 @@ export default function DanhSachThuoc() {
   }>();
 
   const [danhSachThuoc, setDanhSachThuoc] = useState<Thuoc[]>([]);
+  const [caDangChonId, setCaDangChonId] = useState<string | null>(null);
   const [thuocThongBao, setThuocThongBao] = useState<Thuoc | null>(null);
   const [lastReminderThuoc, setLastReminderThuoc] =
     useState<Thuoc | null>(null);
@@ -126,8 +180,7 @@ export default function DanhSachThuoc() {
   const [daTraLoiCauHoi, setDaTraLoiCauHoi] = useState(false);
 
   const [modalSauChup, setModalSauChup] = useState(false);
-  const [thuocDoiChieu, setThuocDoiChieu] =
-    useState<Thuoc | null>(null);
+  const [caDoiChieu, setCaDoiChieu] = useState<CaUong | null>(null);
 
   const reminderDaPhatRef = useRef<string[]>([]);
 
@@ -140,9 +193,11 @@ export default function DanhSachThuoc() {
     }
 
     try {
-      const result = await api(
-        `/thuoc?thongTinId=${thongTinId}`
-      );
+      const [result, reportResult] = await Promise.all([
+        api(`/thuoc?thongTinId=${thongTinId}`),
+        api(`/bao-cao?thongTinId=${thongTinId}&tuNgay=${layNgayHomNay()}&denNgay=${layNgayHomNay()}`),
+      ]);
+      const reports = reportResult.data || [];
 
       const list: Thuoc[] = (result.data || []).map((item: any) => ({
         id: String(item.ID),
@@ -152,6 +207,14 @@ export default function DanhSachThuoc() {
         mauSac: item.MAUTHUOC || "",
         gioUong: String(item.GIOUONG || "").slice(0, 5),
         anhMauUrl: item.ANH_MAU_URL || "",
+        tongSoVien: item.TONG_SO_VIEN == null ? null : Number(item.TONG_SO_VIEN),
+        truocSauAn: item.TRUOC_SAU_AN || "KHONG",
+        ghiChu: item.GHI_CHU || "",
+        ngayBatDau: String(item.NGAY_BAT_DAU || "").slice(0, 10),
+        thuTrongTuan: layNgayTrongTuan(item.THU_TRONG_TUAN),
+        baoCaoId: Number(reports.find((report: any) => Number(report.THUOC_ID) === Number(item.ID))?.ID) || undefined,
+        trangThai: reports.find((report: any) => Number(report.THUOC_ID) === Number(item.ID))?.TRANGTHAI,
+        daBaoNguoiThan: Number(reports.find((report: any) => Number(report.THUOC_ID) === Number(item.ID))?.DA_BAO_NGUOITHAN) === 1,
       }));
 
       setDanhSachThuoc(list);
@@ -161,11 +224,24 @@ export default function DanhSachThuoc() {
       }
     } catch (error: any) {
       Alert.alert(
-        "Lỗi",
-        error?.message || "Không thể tải danh sách thuốc"
+        laBenhNhan ? "Chưa tải được lịch" : "Lỗi",
+        laBenhNhan
+          ? "Không thể tải lịch thuốc lúc này. Vui lòng kiểm tra kết nối và thử lại."
+          : error?.message || "Không thể tải danh sách thuốc"
       );
     }
   }, [thongTinId, laBenhNhan]);
+
+  const thuocHomNay = useMemo(() => {
+    const today = layNgayHomNay();
+    const weekday = new Date().getDay();
+    return danhSachThuoc.filter((item) =>
+      (!item.ngayBatDau || item.ngayBatDau <= today) &&
+      (!item.thuTrongTuan || item.thuTrongTuan.includes(weekday))
+    );
+  }, [danhSachThuoc]);
+  const danhSachCa = useMemo(() => taoCacCa(thuocHomNay), [thuocHomNay]);
+  const caDangChon = danhSachCa.find((ca) => ca.id === caDangChonId) || danhSachCa[0] || null;
 
   // ================= TẠO BÁO CÁO =================
 
@@ -262,6 +338,12 @@ export default function DanhSachThuoc() {
 
     const reminderKey =
       `${layNgayHomNay()}_${thuocCanNhac.id}_${hour}_${minute}`;
+    const caTuThongBao = danhSachCa.find((ca) =>
+      ca.thuoc.some((item) => item.id === thuocCanNhac.id)
+    );
+    if (caTuThongBao) {
+      reminderDaPhatRef.current.push(`${layNgayHomNay()}_${caTuThongBao.id}`);
+    }
 
     if (!reminderDaPhatRef.current.includes(reminderKey)) {
       reminderDaPhatRef.current.push(reminderKey);
@@ -271,12 +353,11 @@ export default function DanhSachThuoc() {
       // Reset dữ liệu xác nhận cũ
       setKetQuaDoiChieu(null);
       setAnhDaChup(null);
-      setCauHoiNgauNhien(null);
+      setCauHoiNgauNhien("Bạn đã uống đúng số lượng và loại thuốc của ca này chưa?");
       setTraLoiCauHoi(null);
       setDaTraLoiCauHoi(false);
 
       setModalSauChup(false);
-      setThuocDoiChieu(null);
 
       // Mở Modal đúng thuốc
       setLastReminderThuoc(thuocCanNhac);
@@ -299,6 +380,7 @@ export default function DanhSachThuoc() {
     params.tenThuoc,
     params.gio,
     danhSachThuoc,
+    danhSachCa,
     router,
   ]);
 
@@ -313,8 +395,8 @@ export default function DanhSachThuoc() {
       const currentMinute = now.getMinutes();
       const today = layNgayHomNay();
 
-      danhSachThuoc.forEach((item) => {
-        const [hour, minute] = item.gioUong
+      danhSachCa.forEach((ca) => {
+        const [hour, minute] = ca.gioUong
           .split(":")
           .map(Number);
 
@@ -322,28 +404,28 @@ export default function DanhSachThuoc() {
           hour === currentHour &&
           minute === currentMinute
         ) {
-          const reminderKey =
-            `${today}_${item.id}_${hour}_${minute}`;
+          const reminderKey = `${today}_${ca.id}`;
 
           if (
-            reminderDaPhatRef.current.includes(reminderKey)
+            reminderDaPhatRef.current.includes(reminderKey) ||
+            ca.thuoc.every((item) => item.trangThai === "DA_UONG" || item.trangThai === "UONG_TRE")
           ) {
             return;
           }
 
           reminderDaPhatRef.current.push(reminderKey);
 
+          const item = ca.thuoc[0];
           setThuocThongBao(item);
           setLastReminderThuoc(item);
           setReminderCount(1);
 
           setKetQuaDoiChieu(null);
           setAnhDaChup(null);
-          setCauHoiNgauNhien(null);
+          setCauHoiNgauNhien("Bạn đã uống đúng số lượng và loại thuốc của ca này chưa?");
           setTraLoiCauHoi(null);
           setDaTraLoiCauHoi(false);
           setModalSauChup(false);
-          setThuocDoiChieu(null);
         }
       });
     };
@@ -359,7 +441,7 @@ export default function DanhSachThuoc() {
       clearTimeout(initialTimer);
       clearInterval(interval);
     };
-  }, [danhSachThuoc, laBenhNhan]);
+  }, [danhSachCa, laBenhNhan]);
 
   // ================= NHẮC LẠI =================
 
@@ -411,28 +493,24 @@ export default function DanhSachThuoc() {
   // ================= CHỤP ẢNH =================
 
   const chupAnh = async () => {
-    const permission =
-      await ImagePicker.requestCameraPermissionsAsync();
-
-    if (!permission.granted) {
-      Alert.alert(
-        "Quyền camera",
-        "Bạn cần cấp quyền camera để chụp ảnh thuốc."
-      );
-
+    try {
+      const permission = await ImagePicker.requestCameraPermissionsAsync();
+      if (!permission.granted) {
+        void guiLoiClient(new Error("Quyền camera bị từ chối."), "camera permission");
+        Alert.alert("Quyền camera", "Bạn cần cấp quyền camera để chụp ảnh thuốc.");
+        return null;
+      }
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ["images"],
+        quality: 0.8,
+      });
+      if (result.canceled || !result.assets?.length) return null;
+      return result.assets[0].uri;
+    } catch (error) {
+      void guiLoiClient(error, "camera capture");
+      Alert.alert("Không mở được camera", "Vui lòng thử lại hoặc nhờ người thân hỗ trợ.");
       return null;
     }
-
-    const result = await ImagePicker.launchCameraAsync({
-      mediaTypes: ["images"],
-      quality: 0.8,
-    });
-
-    if (result.canceled || !result.assets?.length) {
-      return null;
-    }
-
-    return result.assets[0].uri;
   };
 
   // ================= UPLOAD CLOUDINARY =================
@@ -496,6 +574,7 @@ export default function DanhSachThuoc() {
 
       await loadThuocList();
     } catch (error: any) {
+      void guiLoiClient(error, "Cloudinary sample upload");
       Alert.alert(
         "Lỗi",
         error?.response?.data?.message ||
@@ -507,107 +586,146 @@ export default function DanhSachThuoc() {
     }
   };
 
-  // ================= ĐỐI CHIẾU ẢNH =================
-
-  const handleCompareImage = async (thuoc: Thuoc) => {
-    if (!laBenhNhan) {
-      Alert.alert(
-        "Không có quyền",
-        "Chỉ tài khoản bệnh nhân mới được đối chiếu ảnh uống thuốc."
-      );
-      return;
-    }
-
-    if (!thuoc.anhMauUrl) {
-      Alert.alert(
-        "Chưa có ảnh mẫu",
-        "Bạn hãy lưu ảnh mẫu thuốc trước khi đối chiếu."
-      );
-
-      return;
-    }
-
+  const handleCompareGroup = async (ca: CaUong) => {
+    if (!laBenhNhan || !ca.thuoc.length) return;
     const photoUri = await chupAnh();
-
     if (!photoUri) return;
 
     setAnhDaChup(photoUri);
-    setThuocDoiChieu(thuoc);
+    setCaDoiChieu(ca);
     setThuocThongBao(null);
-
-    // Ngừng nhắc lại
     setReminderCount(0);
     setLastReminderThuoc(null);
-
     setModalSauChup(true);
-
     setTraLoiCauHoi(null);
     setDaTraLoiCauHoi(false);
-
-    const index = Math.floor(
-      Math.random() * BO_CAU_HOI.length
-    );
-
-    const cauHoi = BO_CAU_HOI[index];
-
-    setCauHoiNgauNhien(cauHoi);
-
-    setKetQuaDoiChieu({
-      nhanXet:
-        "Đang tiến hành đối chiếu ảnh với thuốc mẫu...",
-    });
-
-    console.log("Ảnh đã chụp:", photoUri);
-    console.log("Câu hỏi:", cauHoi);
-
+    setCauHoiNgauNhien("Bạn đã uống đúng số lượng và loại thuốc của ca này chưa?");
+    setKetQuaDoiChieu({ nhanXet: "Đang đối chiếu ảnh của cả ca thuốc..." });
     setDangXuLy(true);
 
     try {
       const formData = new FormData();
-
-      formData.append(
-        "anhHienTai",
-        {
-          uri: photoUri,
-          type: "image/jpeg",
-          name: "anh-hien-tai.jpg",
-        } as any
-      );
-
-      const response = await api(
-        `/thuoc/${thuoc.id}/doi-chieu-anh`,
-        {
-          method: "POST",
-          body: formData,
-        }
-      );
-
-      const result =
-        response?.data?.data ||
-        response?.data ||
-        response?.result ||
-        response;
-
-      setKetQuaDoiChieu(
-        result && typeof result === "object"
-          ? result
-          : {
-              nhanXet:
-                "Đã chụp ảnh. Bạn hãy tự kiểm tra thuốc.",
-            }
-      );
-    } catch (error: any) {
-      console.log(
-        "Lỗi đối chiếu ảnh:",
-        error?.response?.data || error?.message
-      );
-
+      formData.append("thuocIds", JSON.stringify(ca.thuoc.map((item) => Number(item.id))));
+      formData.append("anhHienTai", {
+        uri: photoUri,
+        type: "image/jpeg",
+        name: "anh-ca-thuoc.jpg",
+      } as any);
+      const response = await api("/thuoc/ca/doi-chieu-anh", {
+        method: "POST",
+        body: formData,
+      });
+      setKetQuaDoiChieu(response?.data || {
+        nhanXet: "Đã chụp ảnh. Hãy tự kiểm tra thuốc trước khi xác nhận.",
+      });
+    } catch (error) {
+      void guiLoiClient(error, "medication group image comparison");
       setKetQuaDoiChieu({
-        nhanXet:
-          "AI chưa thể đối chiếu ảnh. Bạn hãy kiểm tra thuốc thực tế trước khi xác nhận.",
+        nhanXet: "AI chưa thể đối chiếu ảnh. Bạn vẫn có thể kiểm tra thuốc thực tế và chọn câu trả lời.",
+        canhBao: "Kết quả AI không khả dụng.",
       });
     } finally {
       setDangXuLy(false);
+    }
+  };
+
+  const handleConfirmGroup = async () => {
+    if (!laBenhNhan || !thongTinId || !caDoiChieu || !traLoiCauHoi) return;
+    try {
+      setDangXuLy(true);
+      const today = layNgayHomNay();
+      await api("/bao-cao/tao-theo-ngay", {
+        method: "POST",
+        body: JSON.stringify({ thongTinId, ngayUong: today }),
+      });
+      const reports = await api(
+        `/bao-cao?thongTinId=${thongTinId}&tuNgay=${today}&denNgay=${today}`
+      );
+      const medicationIds = new Set(caDoiChieu.thuoc.map((item) => Number(item.id)));
+      const baoCaoIds = (reports.data || [])
+        .filter((report: any) => medicationIds.has(Number(report.THUOC_ID)))
+        .map((report: any) => Number(report.ID));
+      if (baoCaoIds.length !== medicationIds.size) {
+        throw new Error("Không tìm thấy đủ lịch uống thuốc của ca hôm nay.");
+      }
+
+      const anhXacNhanUrl = traLoiCauHoi === "Đã uống đúng" && anhDaChup
+        ? await uploadCloudinary(anhDaChup)
+        : null;
+      await api("/bao-cao/ca/xac-nhan", {
+        method: "POST",
+        body: JSON.stringify({
+          thongTinId,
+          baoCaoIds,
+          traLoi: traLoiCauHoi,
+          anhXacNhanUrl,
+        }),
+      });
+
+      setModalSauChup(false);
+      setCaDoiChieu(null);
+      setAnhDaChup(null);
+      setTraLoiCauHoi(null);
+      setDaTraLoiCauHoi(false);
+      setKetQuaDoiChieu(null);
+      await loadThuocList();
+      Alert.alert(
+        traLoiCauHoi === "Đã uống đúng" ? "Đã ghi nhận" : "Đã lưu câu trả lời",
+        traLoiCauHoi === "Đã uống đúng"
+          ? "Đã ghi nhận uống thuốc cho cả ca."
+          : "Hệ thống chưa ghi nhận ca này là đã uống."
+      );
+    } catch {
+      const message = "Chưa ghi nhận được ca thuốc. Vui lòng kiểm tra kết nối và thử lại, hoặc nhờ người thân hỗ trợ.";
+      docVanBan(message);
+      Alert.alert("Chưa thể xác nhận", message);
+    } finally {
+      setDangXuLy(false);
+    }
+  };
+
+  const handleRequestFamily = async (ca: CaUong) => {
+    if (!thongTinId || !laBenhNhan) return;
+    try {
+      const today = layNgayHomNay();
+      await api("/bao-cao/tao-theo-ngay", {
+        method: "POST",
+        body: JSON.stringify({ thongTinId, ngayUong: today }),
+      });
+      const result = await api(
+        `/bao-cao?thongTinId=${thongTinId}&tuNgay=${today}&denNgay=${today}`
+      );
+      const medicationIds = new Set(ca.thuoc.map((item) => Number(item.id)));
+      const baoCaoIds = (result.data || [])
+        .filter((report: any) => medicationIds.has(Number(report.THUOC_ID)))
+        .map((report: any) => Number(report.ID));
+      const response = await api("/bao-cao/ca/nho-nguoi-than", {
+        method: "POST",
+        body: JSON.stringify({ thongTinId, baoCaoIds }),
+      });
+      setThuocThongBao(null);
+      Alert.alert("Đã gửi yêu cầu", response?.message || "Người thân đã được thông báo.");
+    } catch {
+      Alert.alert("Chưa gửi được yêu cầu", "Vui lòng kiểm tra kết nối hoặc liên hệ trực tiếp với người thân.");
+    }
+  };
+
+  const handleApproveFamilyGroup = async (ca: CaUong) => {
+    if (!thongTinId || laBenhNhan) return;
+    try {
+      const requestedItems = ca.thuoc.filter((item) => item.daBaoNguoiThan);
+      const reportIds = requestedItems.map((item) => item.baoCaoId).filter((id): id is number => Boolean(id));
+      if (!requestedItems.length || reportIds.length !== requestedItems.length) {
+        throw new Error("Không tìm thấy đủ báo cáo của ca.");
+      }
+      await api("/bao-cao/ca/nguoi-than-duyet", {
+        method: "POST",
+        body: JSON.stringify({ thongTinId, baoCaoIds: reportIds }),
+      });
+      await loadThuocList();
+      Alert.alert("Đã duyệt", "Đã ghi nhận xác nhận của người thân cho cả ca.");
+    } catch (error: any) {
+      Alert.alert("Chưa thể duyệt", error?.message || "Không thể duyệt ca thuốc.");
     }
   };
 
@@ -616,114 +734,6 @@ export default function DanhSachThuoc() {
   const handleTraLoiCauHoi = (luaChon: string) => {
     setTraLoiCauHoi(luaChon);
     setDaTraLoiCauHoi(true);
-  };
-
-  // ================= XÁC NHẬN ĐÃ UỐNG =================
-
-  const handleConfirmTaken = async (thuoc: Thuoc) => {
-    try {
-      if (!laBenhNhan) {
-        Alert.alert(
-          "Không có quyền",
-          "Chỉ tài khoản bệnh nhân mới được xác nhận đã uống thuốc."
-        );
-        return;
-      }
-
-      if (!thongTinId) {
-        Alert.alert("Thông báo", "Bạn chưa chọn hồ sơ bệnh nhân.");
-        return;
-      }
-
-      if (!anhDaChup) {
-        Alert.alert(
-          "Thông báo",
-          "Bạn hãy chụp ảnh thuốc để đối chiếu trước."
-        );
-
-        return;
-      }
-
-      if (traLoiCauHoi !== "Đã uống đúng") {
-        Alert.alert(
-          "Chưa thể ghi nhận",
-          "Bạn cần xác nhận đã uống đúng trước khi ghi nhận vào báo cáo."
-        );
-
-        return;
-      }
-
-      setDangXuLy(true);
-
-      const anhXacNhanUrl =
-        await uploadCloudinary(anhDaChup);
-
-      const today = layNgayHomNay();
-
-      await api("/bao-cao/tao-theo-ngay", {
-        method: "POST",
-        body: JSON.stringify({
-          thongTinId,
-          ngayUong: today,
-        }),
-      }).catch(() => {});
-
-      const resultBaoCao = await api(
-        `/bao-cao?thongTinId=${thongTinId}&tuNgay=${today}&denNgay=${today}`
-      );
-
-      const baoCao = (resultBaoCao.data || []).find(
-        (item: any) =>
-          Number(item.THUOC_ID) === Number(thuoc.id)
-      );
-
-      if (!baoCao) {
-        Alert.alert(
-          "Lỗi",
-          "Không tìm thấy lịch uống thuốc hôm nay."
-        );
-
-        return;
-      }
-
-      await api(
-        `/bao-cao/${baoCao.ID}/trang-thai`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({
-            trangThai: "DA_UONG",
-            anhXacNhanUrl,
-          }),
-        }
-      );
-
-      setThuocThongBao(null);
-      setReminderCount(0);
-      setLastReminderThuoc(null);
-
-      setModalSauChup(false);
-      setThuocDoiChieu(null);
-
-      setKetQuaDoiChieu(null);
-      setAnhDaChup(null);
-      setCauHoiNgauNhien(null);
-      setTraLoiCauHoi(null);
-      setDaTraLoiCauHoi(false);
-
-      Alert.alert(
-        "Thành công",
-        "Đã ghi nhận uống thuốc kèm ảnh."
-      );
-    } catch (error: any) {
-      Alert.alert(
-        "Lỗi",
-        error?.response?.data?.message ||
-          error?.message ||
-          "Không thể xác nhận uống thuốc."
-      );
-    } finally {
-      setDangXuLy(false);
-    }
   };
 
   // ================= XÓA THUỐC =================
@@ -788,75 +798,31 @@ export default function DanhSachThuoc() {
     if (dangXuLy) return;
 
     setModalSauChup(false);
-    setThuocDoiChieu(null);
+    setCaDoiChieu(null);
 
     setKetQuaDoiChieu(null);
     setAnhDaChup(null);
     setCauHoiNgauNhien(null);
     setTraLoiCauHoi(null);
     setDaTraLoiCauHoi(false);
+  };
+
+  const handleChupLai = () => {
+    if (dangXuLy || !caDoiChieu) return;
+    const ca = caDoiChieu;
+    setModalSauChup(false);
+    setKetQuaDoiChieu(null);
+    setAnhDaChup(null);
+    setTraLoiCauHoi(null);
+    setDaTraLoiCauHoi(false);
+    void handleCompareGroup(ca);
   };
 
   // ================= CHỤP LẠI =================
 
-  const handleChupLai = () => {
-    if (dangXuLy || !thuocDoiChieu) return;
-
-    const thuoc = thuocDoiChieu;
-
-    setModalSauChup(false);
-    setThuocDoiChieu(null);
-
-    setKetQuaDoiChieu(null);
-    setAnhDaChup(null);
-    setCauHoiNgauNhien(null);
-    setTraLoiCauHoi(null);
-    setDaTraLoiCauHoi(false);
-
-    setThuocThongBao(thuoc);
-    setLastReminderThuoc(thuoc);
-    setReminderCount(1);
-  };
-
-  // ================= XÁC NHẬN NHANH KHÔNG CẦN ẢNH =================
-
-  const handleQuickConfirm = async (thuoc: Thuoc) => {
-    if (!laBenhNhan || !thongTinId) return;
-
-    try {
-      setDangXuLy(true);
-      const today = layNgayHomNay();
-      const resultBaoCao = await api(
-        `/bao-cao?thongTinId=${thongTinId}&tuNgay=${today}&denNgay=${today}`
-      );
-      const baoCao = (resultBaoCao.data || []).find(
-        (item: any) => Number(item.THUOC_ID) === Number(thuoc.id)
-      );
-
-      if (!baoCao) {
-        Alert.alert("Thông báo", "Chưa tìm thấy lịch uống hôm nay.");
-        return;
-      }
-
-      await api(`/bao-cao/${baoCao.ID}/trang-thai`, {
-        method: "PATCH",
-        body: JSON.stringify({ trangThai: "DA_UONG" }),
-      });
-
-      setThuocThongBao(null);
-      setReminderCount(0);
-      setLastReminderThuoc(null);
-
-      docVanBan(`Đã ghi nhận bác uống thuốc ${thuoc.tenThuoc} thành công.`);
-      Alert.alert("Thành công 💚", `Đã ghi nhận uống ${thuoc.tenThuoc}.`);
-    } catch (error: any) {
-      const msg = error?.message || "Không thể xác nhận uống thuốc.";
-      docVanBan(msg);
-      Alert.alert("Thông báo", msg);
-    } finally {
-      setDangXuLy(false);
-    }
-  };
+  const caNhac = thuocThongBao
+    ? danhSachCa.find((ca) => ca.thuoc.some((item) => item.id === thuocThongBao.id))
+    : null;
 
   // ================= GIAO DIỆN =================
 
@@ -890,7 +856,7 @@ export default function DanhSachThuoc() {
               : "Theo dõi lịch uống thuốc mỗi ngày"}
           </Text>
 
-          <TouchableOpacity
+          {!laBenhNhan && <TouchableOpacity
             style={{
               marginTop: 12,
               flexDirection: "row",
@@ -913,10 +879,10 @@ export default function DanhSachThuoc() {
             <Text style={{ color: "#FFFFFF", fontWeight: "800", fontSize: 13 }}>
               Nghe hướng dẫn tủ thuốc
             </Text>
-          </TouchableOpacity>
+          </TouchableOpacity>}
         </View>
 
-        <View style={styles.summaryCard}>
+        {!laBenhNhan && <View style={styles.summaryCard}>
           <View style={styles.summaryIcon}>
             <FontAwesome
               name="heartbeat"
@@ -948,19 +914,113 @@ export default function DanhSachThuoc() {
               An tâm
             </Text>
           </View>
-        </View>
+        </View>}
 
         <View style={styles.sectionHeading}>
           <Text style={styles.sectionTitle}>
-            Danh sách thuốc
+            {laBenhNhan ? "Ca uống thuốc hôm nay" : "Danh sách thuốc"}
           </Text>
 
           <Text style={styles.sectionCaption}>
-            Quản lý, lưu ảnh mẫu và nhắc lịch uống
+            {laBenhNhan ? "Chọn một ca để xem các thuốc cần uống" : "Quản lý, lưu ảnh mẫu và nhắc lịch uống"}
           </Text>
         </View>
 
-        {danhSachThuoc.length === 0 ? (
+        {laBenhNhan ? (
+          <View>
+            {danhSachCa.length === 0 ? (
+              <View style={styles.emptyCard}>
+                <Text style={[styles.emptyTitle, { fontSize: 22 }]}>Hôm nay không có ca uống thuốc</Text>
+                <Text style={[styles.emptyText, { fontSize: 17 }]}>Hãy làm theo hướng dẫn của người thân hoặc bác sĩ.</Text>
+              </View>
+            ) : (
+              <>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10, paddingBottom: 14 }}>
+                  {danhSachCa.map((ca) => {
+                    const selected = ca.id === caDangChon?.id;
+                    const done = ca.thuoc.every((item) => item.trangThai === "DA_UONG" || item.trangThai === "UONG_TRE");
+                    const late = !done && `${ca.gioUong}:00` < new Date().toTimeString().slice(0, 8);
+                    return (
+                      <TouchableOpacity
+                        key={ca.id}
+                        onPress={() => setCaDangChonId(ca.id)}
+                        style={{
+                          width: 190,
+                          padding: 16,
+                          borderRadius: 18,
+                          borderWidth: 2,
+                          borderColor: selected ? "#168C83" : "#DCE7E3",
+                          backgroundColor: selected ? "#E9F7F1" : "#FFFFFF",
+                        }}
+                      >
+                        <Text style={{ fontSize: 18, fontWeight: "900", color: "#1C433B" }}>
+                          Ca {layBuoi(ca.gioUong)} · {ca.gioUong}
+                        </Text>
+                        <Text style={{ fontSize: 16, marginTop: 6 }}>
+                          {ca.thuoc.length} loại thuốc
+                        </Text>
+                        <Text style={{ fontSize: 15, fontWeight: "800", marginTop: 6, color: done ? "#168C83" : late ? "#B54708" : "#506576" }}>
+                          {done ? "Đã uống" : late ? "Trễ giờ" : "Sắp tới"}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+
+                {caDangChon?.thuoc.map((item) => (
+                  <View key={item.id} style={[styles.listItem, { padding: 18 }]}>
+                    <View style={styles.cardTop}>
+                      {item.anhMauUrl ? (
+                        <Image source={{ uri: item.anhMauUrl }} style={{ width: 64, height: 64, borderRadius: 14 }} />
+                      ) : (
+                        <View style={[styles.medicineIcon, { width: 64, height: 64 }]}>
+                          <FontAwesome name="medkit" size={28} color="#168C83" />
+                        </View>
+                      )}
+                      <View style={styles.medicineInfo}>
+                        <Text style={[styles.itemValue, { fontSize: 20 }]}>{item.tenThuoc}</Text>
+                        <Text style={[styles.medicineMeta, { fontSize: 17 }]}>
+                          {item.soLuong || "1"} {layDonViThuoc(item.lieuDung)} · {item.gioUong}
+                        </Text>
+                      </View>
+                    </View>
+                    {item.tongSoVien !== null && item.tongSoVien <= 5 && (
+                      <Text style={{ color: "#B54708", fontSize: 17, fontWeight: "800", marginTop: 8 }}>
+                        {item.tongSoVien === 0
+                          ? "Đã hết thuốc"
+                          : `Sắp hết thuốc · Còn ${item.tongSoVien} ${layDonViThuoc(item.lieuDung)}`}
+                      </Text>
+                    )}
+                    <Text style={{ fontSize: 17, fontWeight: "800", color: "#254B43", marginTop: 10 }}>
+                      {item.truocSauAn === "TRUOC" ? "Trước ăn" : item.truocSauAn === "SAU" ? "Sau ăn" : "Không liên quan bữa ăn"}
+                    </Text>
+                    {!!item.ghiChu && <Text style={{ fontSize: 16, color: "#455A64", marginTop: 6 }}>{item.ghiChu}</Text>}
+                  </View>
+                ))}
+
+                {caDangChon && (
+                  <TouchableOpacity
+                    style={[styles.confirmButton, { minHeight: 68, marginTop: 8 }]}
+                    onPress={() => handleCompareGroup(caDangChon)}
+                    disabled={dangXuLy || caDangChon.thuoc.every((item) => item.trangThai === "DA_UONG" || item.trangThai === "UONG_TRE")}
+                  >
+                    <FontAwesome name="camera" size={23} color="#FFFFFF" />
+                    <Text style={[styles.confirmText, { fontSize: 18 }]}>Chụp ảnh và xác nhận cả ca</Text>
+                  </TouchableOpacity>
+                )}
+                {caDangChon && (
+                  <TouchableOpacity
+                    style={[styles.cancelButton, { minHeight: 52, marginTop: 10 }]}
+                    onPress={() => handleRequestFamily(caDangChon)}
+                    disabled={dangXuLy}
+                  >
+                    <Text style={[styles.cancelText, { fontSize: 17 }]}>Nhờ người thân xác nhận</Text>
+                  </TouchableOpacity>
+                )}
+              </>
+            )}
+          </View>
+        ) : danhSachThuoc.length === 0 ? (
           <View style={styles.emptyCard}>
             <View style={styles.emptyIcon}>
               <FontAwesome
@@ -1017,11 +1077,32 @@ export default function DanhSachThuoc() {
                     {hienThiLieuDung(item.lieuDung) ||
                       "Chưa có liều dùng"}
                   </Text>
+                  {item.tongSoVien !== null && item.tongSoVien <= 5 && (
+                    <Text style={{ color: "#B54708", fontSize: 15, fontWeight: "800", marginTop: 4 }}>
+                      {item.tongSoVien === 0
+                        ? "Đã hết thuốc"
+                        : `Sắp hết · Còn ${item.tongSoVien} ${layDonViThuoc(item.lieuDung)}`}
+                    </Text>
+                  )}
                 </View>
 
                 <TouchableOpacity
                   style={styles.deleteButton}
+                  onPress={() =>
+                    router.push({
+                      pathname: "/ThemThuoc",
+                      params: { thuocId: item.id },
+                    })
+                  }
+                  accessibilityLabel={`Sửa ${item.tenThuoc}`}
+                >
+                  <FontAwesome name="pencil" size={18} color="#168C83" />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.deleteButton}
                   onPress={() => handleDelete(item)}
+                  accessibilityLabel={`Xóa ${item.tenThuoc}`}
                 >
                   <FontAwesome
                     name="trash-o"
@@ -1103,11 +1184,24 @@ export default function DanhSachThuoc() {
                     : "Chụp và lưu ảnh mẫu"}
                 </Text>
               </TouchableOpacity>
+              {item.daBaoNguoiThan && (() => {
+                const ca = danhSachCa.find((group) => group.thuoc.some((medicine) => medicine.id === item.id));
+                return ca ? (
+                  <TouchableOpacity
+                    style={[styles.confirmButton, { marginTop: 10 }]}
+                    onPress={() => handleApproveFamilyGroup(ca)}
+                    disabled={dangXuLy}
+                  >
+                    <FontAwesome name="check-circle" size={18} color="#FFFFFF" />
+                    <Text style={styles.confirmText}>Duyệt yêu cầu xác nhận của ca</Text>
+                  </TouchableOpacity>
+                ) : null;
+              })()}
             </View>
           ))
         )}
 
-        <TouchableOpacity
+        {!laBenhNhan && <TouchableOpacity
           style={styles.addButton}
           activeOpacity={0.85}
           onPress={() => router.push("/ThemThuoc")}
@@ -1127,11 +1221,13 @@ export default function DanhSachThuoc() {
             size={15}
             color="#FFFFFF"
           />
-        </TouchableOpacity>
+        </TouchableOpacity>}
 
-        <Text style={styles.footerNote}>
-          Nhớ uống thuốc đúng theo hướng dẫn của bác sĩ.
-        </Text>
+        {!laBenhNhan && (
+          <Text style={styles.footerNote}>
+            Nhớ uống thuốc đúng theo hướng dẫn của bác sĩ.
+          </Text>
+        )}
       </ScrollView>
 
       {/* ================= MODAL NHẮC UỐNG ================= */}
@@ -1157,22 +1253,26 @@ export default function DanhSachThuoc() {
                 </View>
 
                 <Text style={styles.modalTitle}>
-                  Đã đến giờ uống thuốc!
+                  Đã đến giờ uống thuốc ca {caNhac ? layBuoi(caNhac.gioUong) : ""}
                 </Text>
 
-                <Text style={styles.reminderMedicine}>
-                  {thuocThongBao.tenThuoc}
+                <Text style={[styles.reminderMedicine, { fontSize: 24 }]}>
+                  {caNhac?.gioUong || thuocThongBao.gioUong}
                 </Text>
-
-                <Text style={styles.modalDescription}>
-                  {hienThiLieuDung(thuocThongBao.lieuDung) ||
-                    "Chưa có liều dùng"}{" "}
-                  • {thuocThongBao.mauSac || "Không rõ màu"} •{" "}
-                  {thuocThongBao.gioUong}
-                </Text>
+                {(caNhac?.thuoc || [thuocThongBao]).map((medicine) => (
+                  <View key={medicine.id} style={{ paddingVertical: 8, borderBottomWidth: 1, borderColor: "#E5ECE9" }}>
+                    <Text style={{ fontSize: 19, fontWeight: "800", color: "#203D38" }}>
+                      {medicine.tenThuoc} · {medicine.soLuong || "1"} viên
+                    </Text>
+                    <Text style={{ fontSize: 16, color: "#3D5550", marginTop: 4 }}>
+                      {medicine.truocSauAn === "TRUOC" ? "Trước ăn" : medicine.truocSauAn === "SAU" ? "Sau ăn" : "Không liên quan bữa ăn"}
+                      {medicine.ghiChu ? ` · ${medicine.ghiChu}` : ""}
+                    </Text>
+                  </View>
+                ))}
 
                 <Text style={styles.compareInfo}>
-                  Chụp ảnh thuốc hiện tại để AI hỗ trợ so sánh với ảnh mẫu.
+                  Đặt các viên thuốc của ca này lên khay và chụp một ảnh. Ảnh mẫu không bắt buộc.
                 </Text>
 
                 <TouchableOpacity
@@ -1189,9 +1289,7 @@ export default function DanhSachThuoc() {
                   }}
                   onPress={() =>
                     docVanBan(
-                      `Đã đến giờ uống thuốc ${thuocThongBao.tenThuoc}, liều dùng ${
-                        hienThiLieuDung(thuocThongBao.lieuDung) || "theo đơn"
-                      }, giờ ${thuocThongBao.gioUong}. Bác có thể bấm Đã uống rồi để ghi nhận nhanh, hoặc bấm Chụp ảnh đối chiếu để kiểm tra viên thuốc.`
+                      `Đã đến giờ uống ca ${caNhac ? layBuoi(caNhac.gioUong) : ""}, lúc ${caNhac?.gioUong || thuocThongBao.gioUong}. Hãy kiểm tra danh sách thuốc, lưu ý trước hoặc sau ăn, sau đó chụp một ảnh cho cả ca.`
                     )
                   }
                 >
@@ -1208,37 +1306,10 @@ export default function DanhSachThuoc() {
                 </TouchableOpacity>
 
                 <TouchableOpacity
-                  style={[
-                    styles.confirmButton,
-                    { backgroundColor: "#16A34A", marginBottom: 10 },
-                    dangXuLy && styles.disabledButton,
-                  ]}
-                  disabled={dangXuLy}
-                  onPress={() => handleQuickConfirm(thuocThongBao)}
-                >
-                  <FontAwesome
-                    name="check-circle"
-                    size={20}
-                    color="#FFFFFF"
-                  />
-
-                  <Text style={styles.confirmText}>
-                    Đã uống rồi (Ghi nhận nhanh)
-                  </Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={[
-                    styles.confirmButton,
-                    !thuocThongBao.anhMauUrl &&
-                      styles.disabledButton,
-                  ]}
-                  disabled={
-                    !thuocThongBao.anhMauUrl ||
-                    dangXuLy
-                  }
+                  style={[styles.confirmButton, dangXuLy && styles.disabledButton]}
+                  disabled={dangXuLy || !caNhac}
                   onPress={() =>
-                    handleCompareImage(thuocThongBao)
+                    caNhac && handleCompareGroup(caNhac)
                   }
                 >
                   <FontAwesome
@@ -1248,14 +1319,18 @@ export default function DanhSachThuoc() {
                   />
 
                   <Text style={styles.confirmText}>
-                    Chụp ảnh đối chiếu AI
+                    Chụp một ảnh cho cả ca
                   </Text>
                 </TouchableOpacity>
 
-                {!thuocThongBao.anhMauUrl && (
-                  <Text style={styles.warningText}>
-                    Thuốc này chưa có ảnh mẫu. Hãy lưu ảnh mẫu trước ở danh sách thuốc.
-                  </Text>
+                {caNhac && (
+                  <TouchableOpacity
+                    style={[styles.cancelButton, { marginTop: 8 }]}
+                    onPress={() => handleRequestFamily(caNhac)}
+                    disabled={dangXuLy}
+                  >
+                    <Text style={[styles.cancelText, { fontSize: 16 }]}>Nhờ người thân xác nhận</Text>
+                  </TouchableOpacity>
                 )}
 
                 <TouchableOpacity
@@ -1300,7 +1375,7 @@ export default function DanhSachThuoc() {
                   </Text>
                 </View>
 
-                <Text style={styles.questionContent}>
+                <Text style={[styles.questionContent, { fontSize: 20, lineHeight: 28, fontWeight: "700" }]}>
                   {cauHoiNgauNhien ||
                     "Bạn đã uống đúng thuốc theo lịch nhắc chưa?"}
                 </Text>
@@ -1310,6 +1385,7 @@ export default function DanhSachThuoc() {
                     key={luaChon}
                     style={[
                       styles.answerButton,
+                      { minHeight: 58, justifyContent: "center" },
                       traLoiCauHoi === luaChon &&
                         styles.answerSelected,
                     ]}
@@ -1321,6 +1397,7 @@ export default function DanhSachThuoc() {
                     <Text
                       style={[
                         styles.answerText,
+                        { fontSize: 18, fontWeight: "800" },
                         traLoiCauHoi === luaChon &&
                           styles.answerTextSelected,
                       ]}
@@ -1376,14 +1453,10 @@ export default function DanhSachThuoc() {
                   )}
               </View>
 
-              {traLoiCauHoi === "Đã uống đúng" && (
+              {traLoiCauHoi && (
                 <TouchableOpacity
                   style={styles.confirmButton}
-                  onPress={() => {
-                    if (thuocDoiChieu) {
-                      handleConfirmTaken(thuocDoiChieu);
-                    }
-                  }}
+                  onPress={handleConfirmGroup}
                   disabled={dangXuLy}
                 >
                   <FontAwesome
@@ -1393,7 +1466,9 @@ export default function DanhSachThuoc() {
                   />
 
                   <Text style={styles.confirmText}>
-                    Ghi nhận đã uống thuốc
+                    {traLoiCauHoi === "Đã uống đúng"
+                      ? "Ghi nhận đã uống cả ca"
+                      : "Lưu câu trả lời"}
                   </Text>
                 </TouchableOpacity>
               )}

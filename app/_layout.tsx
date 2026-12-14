@@ -5,6 +5,8 @@ import { Stack, useRouter } from "expo-router";
 import * as Notifications from "expo-notifications";
 import { AuthProvider, useAuth } from "../services/auth";
 import { dangKyPushToken } from "../services/registerPushNotifications";
+import ErrorBoundary from "../components/ErrorBoundary";
+import { guiLoiClient } from "../services/api";
 
 function RootNavigator() {
   const router = useRouter();
@@ -23,6 +25,7 @@ function RootNavigator() {
     daDangKyPushRef.current = pushKey;
     dangKyPushToken(benhNhanDangChon.THONGTIN_ID).catch((err) => {
       console.log("Lỗi đăng ký push token:", err);
+      void guiLoiClient(err, "push token registration");
       daDangKyPushRef.current = null;
     });
   }, [user?.ID, benhNhanDangChon?.THONGTIN_ID]);
@@ -40,6 +43,7 @@ function RootNavigator() {
         tenThuoc?: string;
         gio?: string;
         loai?: string;
+        type?: string;
       };
 
       const notificationId = notification.identifier;
@@ -60,6 +64,12 @@ function RootNavigator() {
             gio: String(data.gio || ""),
           },
         });
+        return;
+      }
+
+      if (data?.type === "MEDICATION_HELP") {
+        daXuLyRef.current = notificationId;
+        router.push("/(tabs)/DanhSachThuoc");
         return;
       }
 
@@ -95,6 +105,7 @@ function RootNavigator() {
       })
       .catch((error) => {
         console.log("Lỗi đọc thông báo gần nhất:", error);
+        void guiLoiClient(error, "read initial notification");
       });
 
     return () => {
@@ -119,8 +130,10 @@ function RootNavigator() {
 
 export default function RootLayout() {
   return (
-    <AuthProvider>
-      <RootNavigator />
-    </AuthProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <RootNavigator />
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }

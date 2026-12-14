@@ -48,6 +48,76 @@ export const API_BASE_URL = resolveApiBaseUrl();
 export const THONG_TIN_ID = 1;
 
 export const SESSION_KEY = "happycare.user";
+const CLIENT_ERROR_QUEUE_KEY = "happycare.client-error-queue";
+let flushingClientErrors = false;
+
+type ClientErrorEntry = {
+  id: string;
+  message: string;
+  stack?: string;
+  context: string;
+};
+
+async function dongBoLogLoiClient() {
+  if (flushingClientErrors) return;
+  flushingClientErrors = true;
+  try {
+    const raw = await AsyncStorage.getItem(CLIENT_ERROR_QUEUE_KEY);
+    const queue: ClientErrorEntry[] = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(queue) || !queue.length) return;
+
+    const sessionRaw = await AsyncStorage.getItem(SESSION_KEY);
+    const token = sessionRaw ? String(JSON.parse(sessionRaw)?.token || "") : "";
+    const sentIds: string[] = [];
+    for (const entry of queue) {
+      try {
+        const response = await fetch(`${API_BASE_URL}/logs/client`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify(entry),
+        });
+        if (!response.ok) break;
+        sentIds.push(entry.id);
+      } catch {
+        break;
+      }
+    }
+
+    if (sentIds.length) {
+      const remaining = queue.filter((entry) => !sentIds.includes(entry.id));
+      await AsyncStorage.setItem(CLIENT_ERROR_QUEUE_KEY, JSON.stringify(remaining));
+    }
+  } catch (error) {
+    console.warn("Không thể đồng bộ log lỗi thiết bị:", error);
+  } finally {
+    flushingClientErrors = false;
+  }
+}
+
+export async function guiLoiClient(error: unknown, context: string) {
+  const err = error instanceof Error ? error : new Error(String(error));
+  const entry: ClientErrorEntry = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    message: err.message.slice(0, 2000),
+    stack: err.stack?.slice(0, 8000),
+    context: context.slice(0, 300),
+  };
+  try {
+    const raw = await AsyncStorage.getItem(CLIENT_ERROR_QUEUE_KEY);
+    const queue: ClientErrorEntry[] = raw ? JSON.parse(raw) : [];
+    const safeQueue = Array.isArray(queue) ? queue : [];
+    await AsyncStorage.setItem(
+      CLIENT_ERROR_QUEUE_KEY,
+      JSON.stringify([...safeQueue, entry].slice(-20))
+    );
+    await dongBoLogLoiClient();
+  } catch (loggingError) {
+    console.warn("Không thể lưu log lỗi thiết bị:", loggingError);
+  }
+}
 
 // =====================================================
 // HÀM GỌI API
@@ -90,10 +160,16 @@ export async function api(
     headers.set("Content-Type", "application/json");
   }
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...options,
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch (error) {
+    void guiLoiClient(error, `${options.method || "GET"} ${path}`);
+    throw error;
+  }
 
   if (response.status === 204) {
     return null;
@@ -107,7 +183,9 @@ export async function api(
       data = JSON.parse(rawText);
     } catch {
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: Máy chủ trả về phản hồi không hợp lệ.`);
+        const error = new Error(`HTTP ${response.status}: Máy chủ trả về phản hồi không hợp lệ.`);
+        void guiLoiClient(error, `${options.method || "GET"} ${path}`);
+        throw error;
       }
       return rawText;
     }
@@ -115,9 +193,12 @@ export async function api(
 
   if (!response.ok) {
     console.error("[API ERROR]", path, response.status, data);
-    throw new Error(data?.message || `HTTP ${response.status}`);
+    const error = new Error(data?.message || `HTTP ${response.status}`);
+    void guiLoiClient(error, `${options.method || "GET"} ${path} (${response.status})`);
+    throw error;
   }
 
+  if (path !== "/logs/client") void dongBoLogLoiClient();
   return data;
 }
 
